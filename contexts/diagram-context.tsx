@@ -207,64 +207,102 @@ export function DiagramProvider({ children }: { children: React.ReactNode }) {
         // Map format to draw.io export format
         const drawioFormat = format === "drawio" ? "xmlsvg" : format
 
+        // Set up timeout to prevent hanging if export fails
+        const timeoutId = setTimeout(() => {
+            if (saveResolverRef.current.resolver) {
+                console.error(
+                    `[saveDiagramToFile] Export timeout for format: ${format}`,
+                )
+                saveResolverRef.current = { resolver: null, format: null }
+            }
+        }, 10000) // 10 second timeout for exports
+
         // Set up the resolver before triggering export
         saveResolverRef.current = {
             resolver: (exportData: string) => {
-                let fileContent: string | Blob
-                let mimeType: string
-                let extension: string
+                // Clear timeout since we received a response
+                clearTimeout(timeoutId)
 
-                if (format === "drawio") {
-                    // Extract XML from SVG for .drawio format
-                    const xml = extractDiagramXML(exportData)
-                    let xmlContent = xml
-                    if (!xml.includes("<mxfile")) {
-                        xmlContent = `<mxfile><diagram name="Page-1" id="page-1">${xml}</diagram></mxfile>`
+                try {
+                    let fileContent: string | Blob
+                    let mimeType: string
+                    let extension: string
+
+                    if (format === "drawio") {
+                        // Extract XML from SVG for .drawio format
+                        const xml = extractDiagramXML(exportData)
+                        let xmlContent = xml
+                        if (!xml.includes("<mxfile")) {
+                            xmlContent = `<mxfile><diagram name="Page-1" id="page-1">${xml}</diagram></mxfile>`
+                        }
+                        fileContent = xmlContent
+                        mimeType = "application/xml"
+                        extension = ".drawio"
+
+                        // Save to localStorage when user manually saves
+                        localStorage.setItem(
+                            STORAGE_DIAGRAM_XML_KEY,
+                            xmlContent,
+                        )
+                    } else if (format === "png") {
+                        // PNG data comes as base64 data URL
+                        // Validate that we received valid PNG data
+                        if (
+                            !exportData ||
+                            typeof exportData !== "string" ||
+                            !exportData.startsWith("data:image/png")
+                        ) {
+                            console.error(
+                                "[saveDiagramToFile] Invalid PNG export data received",
+                            )
+                            return
+                        }
+                        fileContent = exportData
+                        mimeType = "image/png"
+                        extension = ".png"
+                    } else {
+                        // SVG format
+                        if (!exportData || typeof exportData !== "string") {
+                            console.error(
+                                "[saveDiagramToFile] Invalid SVG export data received",
+                            )
+                            return
+                        }
+                        fileContent = exportData
+                        mimeType = "image/svg+xml"
+                        extension = ".svg"
                     }
-                    fileContent = xmlContent
-                    mimeType = "application/xml"
-                    extension = ".drawio"
 
-                    // Save to localStorage when user manually saves
-                    localStorage.setItem(STORAGE_DIAGRAM_XML_KEY, xmlContent)
-                } else if (format === "png") {
-                    // PNG data comes as base64 data URL
-                    fileContent = exportData
-                    mimeType = "image/png"
-                    extension = ".png"
-                } else {
-                    // SVG format
-                    fileContent = exportData
-                    mimeType = "image/svg+xml"
-                    extension = ".svg"
-                }
+                    // Log save event to Langfuse (flags the trace)
+                    logSaveToLangfuse(filename, format, sessionId)
 
-                // Log save event to Langfuse (flags the trace)
-                logSaveToLangfuse(filename, format, sessionId)
+                    // Handle download
+                    let url: string
+                    if (
+                        typeof fileContent === "string" &&
+                        fileContent.startsWith("data:")
+                    ) {
+                        // Already a data URL (PNG)
+                        url = fileContent
+                    } else {
+                        const blob = new Blob([fileContent], { type: mimeType })
+                        url = URL.createObjectURL(blob)
+                    }
 
-                // Handle download
-                let url: string
-                if (
-                    typeof fileContent === "string" &&
-                    fileContent.startsWith("data:")
-                ) {
-                    // Already a data URL (PNG)
-                    url = fileContent
-                } else {
-                    const blob = new Blob([fileContent], { type: mimeType })
-                    url = URL.createObjectURL(blob)
-                }
+                    const a = document.createElement("a")
+                    a.href = url
+                    a.download = `${filename}${extension}`
+                    document.body.appendChild(a)
+                    a.click()
+                    document.body.removeChild(a)
 
-                const a = document.createElement("a")
-                a.href = url
-                a.download = `${filename}${extension}`
-                document.body.appendChild(a)
-                a.click()
-                document.body.removeChild(a)
-
-                // Delay URL revocation to ensure download completes
-                if (!url.startsWith("data:")) {
-                    setTimeout(() => URL.revokeObjectURL(url), 100)
+                    // Delay URL revocation to ensure download completes
+                    // Use longer delay for larger files (PNG especially)
+                    if (!url.startsWith("data:")) {
+                        setTimeout(() => URL.revokeObjectURL(url), 1000)
+                    }
+                } catch (error) {
+                    console.error("[saveDiagramToFile] Export failed:", error)
                 }
             },
             format,
