@@ -88,7 +88,9 @@ Use the standard MCP configuration with:
 - **Real-time Preview**: Diagrams appear and update in your browser as the AI creates them
 - **Natural Language**: Describe diagrams in plain text - flowcharts, architecture diagrams, etc.
 - **Edit Support**: Modify existing diagrams with natural language instructions
-- **Export**: Save diagrams as `.drawio` files
+- **Export**: Save diagrams as `.drawio`, PNG, or SVG files
+- **XML Validation**: Validate and auto-fix common XML issues
+- **Templates**: Pre-built templates for flowcharts, sequence diagrams, ER diagrams, and more
 - **Self-contained**: Embedded server, works offline (except draw.io UI which loads from embed.diagrams.net)
 
 ## Available Tools
@@ -99,7 +101,34 @@ Use the standard MCP configuration with:
 | `display_diagram` | Create a new diagram from XML |
 | `edit_diagram` | Edit diagram by ID-based operations (update/add/delete cells) |
 | `get_diagram` | Get the current diagram XML |
-| `export_diagram` | Save diagram to a `.drawio` file |
+| `export_diagram` | Save diagram to `.drawio`, PNG, or SVG format |
+| `validate_xml` | Validate draw.io XML and auto-fix common issues |
+
+## Available Resources
+
+| Resource | Description |
+|----------|-------------|
+| `templates://list` | List of available diagram templates |
+| `templates://flowchart` | Basic flowchart template |
+| `templates://sequence` | UML sequence diagram template |
+| `templates://er-diagram` | Entity-relationship diagram template |
+| `templates://aws-architecture` | AWS cloud architecture template |
+| `templates://class-diagram` | UML class diagram template |
+| `templates://mindmap` | Mind map diagram template |
+| `reference://styles` | Draw.io styling guide (shapes, edges, colors) |
+
+## Available Prompts
+
+| Prompt | Description |
+|--------|-------------|
+| `diagram-workflow` | Guidelines for creating and editing diagrams |
+| `create-diagram` | Create a diagram from a description |
+| `create-flowchart` | Create a flowchart from process steps |
+| `create-sequence` | Create a UML sequence diagram |
+| `create-er-diagram` | Create an entity-relationship diagram |
+| `create-class-diagram` | Create a UML class diagram |
+| `create-architecture` | Create a system architecture diagram |
+| `create-mindmap` | Create a mind map diagram |
 
 ## How It Works
 

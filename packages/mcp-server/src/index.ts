@@ -35,12 +35,19 @@ import {
     type DiagramOperation,
 } from "./diagram-operations.js"
 import {
-    getServerPort,
     getState,
+    requestExport,
     setState,
     startHttpServer,
 } from "./http-server.js"
 import { log } from "./logger.js"
+import {
+    formatXML,
+    validateAndFixXml,
+    validateMxCellStructure,
+} from "./utils.js"
+import { registerResources } from "./resources.js"
+import { registerPrompts } from "./prompts.js"
 
 // Server configuration
 const config = {
@@ -59,6 +66,10 @@ const server = new McpServer({
     name: "next-ai-drawio",
     version: "0.1.2",
 })
+
+// Register resources and prompts
+registerResources(server)
+registerPrompts(server)
 
 // Register prompt with workflow guidance
 server.prompt(
@@ -382,6 +393,90 @@ server.registerTool(
     },
 )
 
+// Tool: validate_xml
+server.registerTool(
+    "validate_xml",
+    {
+        description:
+            "Validate draw.io XML for common issues like duplicate IDs, unclosed tags, " +
+            "unescaped characters, and nested mxCell elements. Can auto-fix many issues.",
+        inputSchema: {
+            xml: z.string().describe("The draw.io XML to validate"),
+            autoFix: z
+                .boolean()
+                .default(true)
+                .describe("Attempt to auto-fix common issues (default: true)"),
+            format: z
+                .boolean()
+                .optional()
+                .describe("Format the output XML with proper indentation"),
+        },
+    },
+    async ({ xml, autoFix, format: shouldFormat }) => {
+        try {
+            if (autoFix) {
+                const result = validateAndFixXml(xml)
+
+                let outputXml = result.fixed || xml
+                if (shouldFormat && outputXml) {
+                    outputXml = formatXML(outputXml)
+                }
+
+                return {
+                    content: [
+                        {
+                            type: "text",
+                            text: JSON.stringify(
+                                {
+                                    valid: result.valid,
+                                    error: result.error,
+                                    fixes: result.fixes,
+                                    wasFixed: result.fixes.length > 0,
+                                    xml: outputXml,
+                                },
+                                null,
+                                2,
+                            ),
+                        },
+                    ],
+                }
+            } else {
+                const error = validateMxCellStructure(xml)
+
+                let outputXml = xml
+                if (shouldFormat) {
+                    outputXml = formatXML(xml)
+                }
+
+                return {
+                    content: [
+                        {
+                            type: "text",
+                            text: JSON.stringify(
+                                {
+                                    valid: !error,
+                                    error: error,
+                                    xml: outputXml,
+                                },
+                                null,
+                                2,
+                            ),
+                        },
+                    ],
+                }
+            }
+        } catch (error) {
+            const message =
+                error instanceof Error ? error.message : String(error)
+            log.error("validate_xml failed:", message)
+            return {
+                content: [{ type: "text", text: `Error: ${message}` }],
+                isError: true,
+            }
+        }
+    },
+)
+
 // Tool: export_diagram
 server.registerTool(
     "export_diagram",
@@ -393,9 +488,15 @@ server.registerTool(
                 .describe(
                     "File path to save the diagram (e.g., ./diagram.drawio)",
                 ),
+            format: z
+                .enum(["drawio", "png", "svg"])
+                .default("drawio")
+                .describe(
+                    "Export format: 'drawio' (XML), 'png' (image), or 'svg' (vector)",
+                ),
         },
     },
-    async ({ path }) => {
+    async ({ path, format }) => {
         try {
             if (!currentSession) {
                 return {
@@ -430,23 +531,69 @@ server.registerTool(
             const fs = await import("node:fs/promises")
             const nodePath = await import("node:path")
 
+            // Determine file extension based on format
+            const extensions: Record<string, string> = {
+                drawio: ".drawio",
+                png: ".png",
+                svg: ".svg",
+            }
             let filePath = path
-            if (!filePath.endsWith(".drawio")) {
-                filePath = `${filePath}.drawio`
+            const ext = extensions[format]
+            if (!filePath.endsWith(ext)) {
+                // Remove any existing extension and add the correct one
+                filePath = filePath.replace(/\.(drawio|png|svg)$/i, "") + ext
             }
 
             const absolutePath = nodePath.resolve(filePath)
-            await fs.writeFile(absolutePath, currentSession.xml, "utf-8")
 
-            log.info(`Diagram exported to ${absolutePath}`)
+            if (format === "drawio") {
+                // Write XML directly
+                await fs.writeFile(absolutePath, currentSession.xml, "utf-8")
+                log.info(`Diagram exported to ${absolutePath}`)
 
-            return {
-                content: [
-                    {
-                        type: "text",
-                        text: `Diagram exported successfully!\n\nFile: ${absolutePath}\nSize: ${currentSession.xml.length} characters`,
-                    },
-                ],
+                return {
+                    content: [
+                        {
+                            type: "text",
+                            text: `Diagram exported successfully!\n\nFile: ${absolutePath}\nSize: ${currentSession.xml.length} characters`,
+                        },
+                    ],
+                }
+            } else {
+                // PNG or SVG: Request export from browser
+                log.info(`Requesting ${format} export from browser...`)
+
+                const exportData = await requestExport(currentSession.id, format)
+
+                // exportData is a data URL like "data:image/png;base64,..." or SVG data
+                let fileData: Buffer
+
+                if (exportData.startsWith("data:")) {
+                    // Extract base64 data from data URL
+                    const base64Match = exportData.match(
+                        /^data:[^;]+;base64,(.+)$/,
+                    )
+                    if (base64Match) {
+                        fileData = Buffer.from(base64Match[1], "base64")
+                    } else {
+                        throw new Error("Invalid data URL format from export")
+                    }
+                } else {
+                    // Raw data (shouldn't happen, but handle it)
+                    fileData = Buffer.from(exportData, "utf-8")
+                }
+
+                await fs.writeFile(absolutePath, fileData)
+                log.info(`Diagram exported to ${absolutePath}`)
+
+                return {
+                    content: [
+                        {
+                            type: "text",
+                            text: `Diagram exported successfully!\n\nFile: ${absolutePath}\nFormat: ${format.toUpperCase()}\nSize: ${fileData.length} bytes`,
+                        },
+                    ],
+                }
             }
         } catch (error) {
             const message =

@@ -14,8 +14,18 @@ interface SessionState {
     lastUpdated: Date
 }
 
+interface ExportRequest {
+    format: "png" | "svg"
+    resolve: (data: string) => void
+    reject: (error: Error) => void
+    timeout: NodeJS.Timeout
+}
+
 // In-memory state store (shared with MCP server in same process)
 export const stateStore = new Map<string, SessionState>()
+
+// Pending export requests (for PNG/SVG export via browser)
+const exportRequests = new Map<string, ExportRequest>()
 
 let server: http.Server | null = null
 let serverPort: number = 6002
@@ -44,6 +54,58 @@ export function setState(sessionId: string, xml: string): number {
 
     log.debug(`State updated: session=${sessionId}, version=${newVersion}`)
     return newVersion
+}
+
+/**
+ * Request an export from the browser (PNG or SVG)
+ * Returns a promise that resolves when the browser sends back the exported data
+ */
+export function requestExport(
+    sessionId: string,
+    format: "png" | "svg",
+): Promise<string> {
+    return new Promise((resolve, reject) => {
+        // Clear any existing request for this session
+        const existing = exportRequests.get(sessionId)
+        if (existing) {
+            clearTimeout(existing.timeout)
+            existing.reject(new Error("Export superseded by new request"))
+        }
+
+        const timeout = setTimeout(() => {
+            exportRequests.delete(sessionId)
+            reject(new Error("Export timeout - browser did not respond within 30 seconds"))
+        }, 30000)
+
+        exportRequests.set(sessionId, { format, resolve, reject, timeout })
+        log.info(`Export requested: session=${sessionId}, format=${format}`)
+    })
+}
+
+/**
+ * Get pending export request for a session (used by polling)
+ */
+export function getExportRequest(
+    sessionId: string,
+): { format: "png" | "svg" } | null {
+    const req = exportRequests.get(sessionId)
+    return req ? { format: req.format } : null
+}
+
+/**
+ * Complete an export request with data from browser
+ */
+export function completeExport(sessionId: string, data: string): boolean {
+    const req = exportRequests.get(sessionId)
+    if (req) {
+        clearTimeout(req.timeout)
+        exportRequests.delete(sessionId)
+        req.resolve(data)
+        log.info(`Export completed: session=${sessionId}`)
+        return true
+    }
+    log.warn(`No pending export for session=${sessionId}`)
+    return false
 }
 
 /**
@@ -154,6 +216,8 @@ function handleRequest(
     ) {
         res.writeHead(200, { "Content-Type": "application/json" })
         res.end(JSON.stringify({ status: "ok", mcp: true }))
+    } else if (url.pathname === "/api/export") {
+        handleExportApi(req, res)
     } else {
         res.writeHead(404)
         res.end("Not Found")
@@ -164,7 +228,7 @@ function handleRequest(
  * Serve the HTML page with draw.io embed
  */
 function serveHtml(
-    req: http.IncomingMessage,
+    _req: http.IncomingMessage,
     res: http.ServerResponse,
     url: URL,
 ): void {
@@ -191,12 +255,14 @@ function handleStateApi(
         }
 
         const state = stateStore.get(sessionId)
+        const exportRequest = getExportRequest(sessionId)
         res.writeHead(200, { "Content-Type": "application/json" })
         res.end(
             JSON.stringify({
                 xml: state?.xml || null,
                 version: state?.version || 0,
                 lastUpdated: state?.lastUpdated?.toISOString() || null,
+                exportRequest: exportRequest,
             }),
         )
     } else if (req.method === "POST") {
@@ -225,6 +291,42 @@ function handleStateApi(
         res.writeHead(405)
         res.end("Method Not Allowed")
     }
+}
+
+/**
+ * Handle export API requests (receives exported data from browser)
+ */
+function handleExportApi(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+): void {
+    if (req.method !== "POST") {
+        res.writeHead(405)
+        res.end("Method Not Allowed")
+        return
+    }
+
+    let body = ""
+    req.on("data", (chunk) => {
+        body += chunk
+    })
+    req.on("end", () => {
+        try {
+            const { sessionId, data } = JSON.parse(body)
+            if (!sessionId || !data) {
+                res.writeHead(400, { "Content-Type": "application/json" })
+                res.end(JSON.stringify({ error: "sessionId and data required" }))
+                return
+            }
+
+            const completed = completeExport(sessionId, data)
+            res.writeHead(200, { "Content-Type": "application/json" })
+            res.end(JSON.stringify({ success: completed }))
+        } catch {
+            res.writeHead(400, { "Content-Type": "application/json" })
+            res.end(JSON.stringify({ error: "Invalid JSON" }))
+        }
+    })
 }
 
 /**
@@ -279,6 +381,7 @@ function getHtmlPage(sessionId: string): string {
         let isDrawioReady = false;
         let pendingXml = null;
         let lastLoadedXml = null;
+        let pendingExport = null; // Tracks pending export request
 
         // Listen for messages from draw.io
         window.addEventListener('message', (event) => {
@@ -309,9 +412,10 @@ function getHtmlPage(sessionId: string): string {
                     pushState(msg.xml);
                 }
             } else if (msg.event === 'export') {
-                // Export completed
-                if (msg.data) {
-                    pushState(msg.data);
+                // Export completed - send to server
+                if (msg.data && pendingExport) {
+                    sendExportData(msg.data);
+                    pendingExport = null;
                 }
             } else if (msg.event === 'autosave') {
                 // Autosave - push to state
@@ -319,6 +423,28 @@ function getHtmlPage(sessionId: string): string {
                     pushState(msg.xml);
                 }
             }
+        }
+
+        async function sendExportData(data) {
+            if (!sessionId) return;
+            try {
+                await fetch('/api/export', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ sessionId, data })
+                });
+            } catch (e) {
+                console.error('Failed to send export data:', e);
+            }
+        }
+
+        function triggerExport(format) {
+            if (!isDrawioReady) return;
+            pendingExport = format;
+            iframe.contentWindow.postMessage(JSON.stringify({
+                action: 'export',
+                format: format
+            }), '*');
         }
 
         function loadDiagram(xml) {
@@ -367,6 +493,11 @@ function getHtmlPage(sessionId: string): string {
                 if (state.version && state.version > currentVersion && state.xml) {
                     currentVersion = state.version;
                     loadDiagram(state.xml);
+                }
+
+                // Check for pending export request from server
+                if (state.exportRequest && !pendingExport) {
+                    triggerExport(state.exportRequest.format);
                 }
             } catch (e) {
                 console.error('Failed to poll state:', e);
